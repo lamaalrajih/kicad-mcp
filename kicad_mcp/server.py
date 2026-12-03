@@ -7,7 +7,7 @@ import signal
 import logging
 import functools
 from typing import Callable
-from fastmcp import FastMCP
+from mcp.server.fastmcp import FastMCP
 
 # Import resource handlers
 from kicad_mcp.resources.projects import register_project_resources

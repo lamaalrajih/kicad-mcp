@@ -9,7 +9,7 @@ import json
 import os
 from typing import Any
 
-from fastmcp import Context, FastMCP
+from mcp.server.fastmcp import Context, FastMCP
 
 from kicad_mcp.utils.boundary_validator import BoundaryValidator
 from kicad_mcp.utils.file_utils import get_project_files
