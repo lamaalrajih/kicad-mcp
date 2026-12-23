@@ -1,65 +1,60 @@
 """
 KiCad schematic netlist extraction utilities.
 """
-import os
-import re
-from typing import Any, Dict, List
+
 from collections import defaultdict
+from pathlib import Path
+import re
+from tempfile import TemporaryDirectory
+from typing import Any
+from xml.etree.ElementTree import Element
+
+from defusedxml.ElementTree import parse as parse_xml  # type: ignore[import-untyped]
+
+from kicad_mcp import config
+from kicad_mcp.utils import secure_subprocess
+from kicad_mcp.utils.path_validator import PathValidator, get_default_validator
+
 
 class SchematicParser:
     """Parser for KiCad schematic files to extract netlist information."""
-    
+
     def __init__(self, schematic_path: str):
         """Initialize the schematic parser.
-        
+
         Args:
             schematic_path: Path to the KiCad schematic file (.kicad_sch)
         """
-        self.schematic_path = schematic_path
-        self.content = ""
-        self.components = []
-        self.labels = []
-        self.wires = []
-        self.junctions = []
-        self.no_connects = []
-        self.power_symbols = []
-        self.hierarchical_labels = []
-        self.global_labels = []
-        
-        # Netlist information
-        self.nets = defaultdict(list)  # Net name -> connected pins
-        self.component_pins = {}  # (component_ref, pin_num) -> net_name
-        
-        # Component information
-        self.component_info = {}  # component_ref -> component details
-        
-        # Load the file
-        self._load_schematic()
+        validator = PathValidator(
+            {
+                *get_default_validator().trusted_roots,
+                config.KICAD_USER_DIR,
+                *config.ADDITIONAL_SEARCH_PATHS,
+            }
+        )
+        self.schematic_path = validator.validate_kicad_file(schematic_path, "schematic")
+        self.content = Path(self.schematic_path).read_text(encoding="utf-8")
+        self.components: list[dict[str, Any]] = []
+        self.labels: list[dict[str, Any]] = []
+        self.wires: list[dict[str, Any]] = []
+        self.junctions: list[dict[str, Any]] = []
+        self.no_connects: list[dict[str, Any]] = []
+        self.power_symbols: list[dict[str, Any]] = []
+        self.hierarchical_labels: list[dict[str, Any]] = []
+        self.global_labels: list[dict[str, Any]] = []
 
-    def _load_schematic(self) -> None:
-        """Load the schematic file content."""
-        if not os.path.exists(self.schematic_path):
-            print(f"Schematic file not found: {self.schematic_path}")
-            raise FileNotFoundError(f"Schematic file not found: {self.schematic_path}")
-        
-        try:
-            with open(self.schematic_path, 'r') as f:
-                self.content = f.read()
-                print(f"Successfully loaded schematic: {self.schematic_path}")
-        except Exception as e:
-            print(f"Error reading schematic file: {str(e)}")
-            raise
+        self.nets: dict[str, list[dict[str, str]]] = defaultdict(list)
+        self.component_pins: dict[tuple[str, str], str] = {}
 
-    def parse(self) -> Dict[str, Any]:
+        self.component_info: dict[str, dict[str, Any]] = {}
+
+    def parse(self) -> dict[str, Any]:
         """Parse the schematic to extract netlist information.
-        
+
         Returns:
             Dictionary with parsed netlist information
         """
         print("Starting schematic parsing")
-        
-        # Extract symbols (components)
-        self._extract_components()
         
         # Extract wires
         self._extract_wires()
@@ -76,8 +71,9 @@ class SchematicParser:
         # Extract no-connects
         self._extract_no_connects()
         
-        # Build netlist
-        self._build_netlist()
+        netlist = self._export_netlist()
+        self._extract_components(netlist)
+        self._build_netlist(netlist)
         
         # Create result
         result = {
@@ -94,7 +90,7 @@ class SchematicParser:
         print(f"Schematic parsing complete: found {len(self.component_info)} components and {len(self.nets)} nets")
         return result
 
-    def _extract_s_expressions(self, pattern: str) -> List[str]:
+    def _extract_s_expressions(self, pattern: str) -> list[str]:
         """Extract all matching S-expressions from the schematic content.
         
         Args:
@@ -129,89 +125,74 @@ class SchematicParser:
                     if depth == 0:
                         # Found the end of the S-expression
                         break
-                
+
                 current_pos += 1
-            
+
             matches.append(s_exp)
-        
+
         return matches
 
-    def _extract_components(self) -> None:
-        """Extract component information from schematic."""
-        print("Extracting components")
-        
-        # Extract all symbol expressions (components)
-        symbols = self._extract_s_expressions(r'\(symbol\s+')
-        
-        for symbol in symbols:
-            component = self._parse_component(symbol)
-            if component:
-                self.components.append(component)
-                
-                # Add to component info dictionary
-                ref = component.get('reference', 'Unknown')
-                self.component_info[ref] = component
-        
-        print(f"Extracted {len(self.components)} components")
+    def _export_netlist(self) -> Element:
+        """Ask KiCad to resolve connectivity, including shared labels and child sheets."""
+        with TemporaryDirectory(prefix="kicad_mcp_") as directory:
+            output = Path(directory) / "netlist.xml"
+            result = secure_subprocess.run_kicad_command(
+                [
+                    "sch",
+                    "export",
+                    "netlist",
+                    "--format",
+                    "kicadxml",
+                    "--output",
+                    str(output),
+                    self.schematic_path,
+                ]
+            )
+            if result.returncode:
+                detail = (result.stderr or result.stdout or "").strip()
+                raise RuntimeError(f"KiCad netlist export failed ({result.returncode}): {detail}")
+            root: Element = parse_xml(output).getroot()
+            return root
 
-    def _parse_component(self, symbol_expr: str) -> Dict[str, Any]:
-        """Parse a component from a symbol S-expression.
-        
-        Args:
-            symbol_expr: Symbol S-expression
-            
-        Returns:
-            Component information dictionary
-        """
-        component = {}
-        
-        # Extract library component ID
-        lib_id_match = re.search(r'\(lib_id\s+"([^"]+)"\)', symbol_expr)
-        if lib_id_match:
-            component['lib_id'] = lib_id_match.group(1)
-        
-        # Extract reference (e.g., R1, C2)
-        property_matches = re.finditer(r'\(property\s+"([^"]+)"\s+"([^"]+)"', symbol_expr)
-        for match in property_matches:
-            prop_name = match.group(1)
-            prop_value = match.group(2)
-            
-            if prop_name == "Reference":
-                component['reference'] = prop_value
-            elif prop_name == "Value":
-                component['value'] = prop_value
-            elif prop_name == "Footprint":
-                component['footprint'] = prop_value
-            else:
-                # Store other properties
-                if 'properties' not in component:
-                    component['properties'] = {}
-                component['properties'][prop_name] = prop_value
-        
-        # Extract position
-        pos_match = re.search(r'\(at\s+([\d\.-]+)\s+([\d\.-]+)(\s+[\d\.-]+)?\)', symbol_expr)
-        if pos_match:
-            component['position'] = {
-                'x': float(pos_match.group(1)),
-                'y': float(pos_match.group(2)),
-                'angle': float(pos_match.group(3).strip() if pos_match.group(3) else 0)
+    def _extract_components(self, netlist: Element) -> None:
+        """Keep sheet positions alongside the components and pin names exported by KiCad."""
+        parts = {
+            (part.attrib["lib"], part.attrib["part"]): part.findall("pins/pin")
+            for part in netlist.findall("libparts/libpart")
+        }
+        for item in netlist.findall("components/comp"):
+            ref = item.attrib["ref"]
+            component: dict[str, Any] = {"reference": ref, "value": item.findtext("value", "")}
+            source = item.find("libsource")
+            if source is not None:
+                lib, part = source.attrib["lib"], source.attrib["part"]
+                component["lib_id"] = f"{lib}:{part}"
+                component["pins"] = [
+                    {"num": pin.attrib["num"], "name": pin.get("name", "")}
+                    for pin in parts.get((lib, part), [])
+                ]
+            if footprint := item.findtext("footprint"):
+                component["footprint"] = footprint
+            fields = {
+                field.attrib["name"]: field.text
+                for field in item.findall("fields/field")
+                if field.text and field.attrib["name"] not in {"Reference", "Value", "Footprint"}
             }
-        
-        # Extract pins
-        pins = []
-        pin_matches = re.finditer(r'\(pin\s+\(num\s+"([^"]+)"\)\s+\(name\s+"([^"]+)"\)', symbol_expr)
-        for match in pin_matches:
-            pin_num = match.group(1)
-            pin_name = match.group(2)
-            pins.append({
-                'num': pin_num,
-                'name': pin_name
-            })
-        
-        if pins:
-            component['pins'] = pins
-        
-        return component
+            if fields:
+                component["properties"] = fields
+            self.component_info[ref] = component
+            self.components.append(component)
+
+        # Netlists omit coordinates. Only placed symbols have a lib_id.
+        for symbol in self._extract_s_expressions(r"\(symbol\s+\(lib_id\s+"):
+            ref_match = re.search(r'\(property\s+"Reference"\s+"([^"]+)"', symbol)
+            pos = re.search(r"\(at\s+([\d.-]+)\s+([\d.-]+)(?:\s+([\d.-]+))?\)", symbol)
+            if ref_match and pos and ref_match[1] in self.component_info:
+                self.component_info[ref_match[1]]["position"] = {
+                    "x": float(pos[1]),
+                    "y": float(pos[2]),
+                    "angle": float(pos[3] or 0),
+                }
 
     def _extract_wires(self) -> None:
         """Extract wire information from schematic."""
@@ -356,41 +337,17 @@ class SchematicParser:
         
         print(f"Extracted {len(self.no_connects)} no-connects")
 
-    def _build_netlist(self) -> None:
-        """Build the netlist from extracted components and connections."""
-        print("Building netlist from schematic data")
-        
-        # TODO: Implement netlist building algorithm
-        # This is a complex task that involves:
-        # 1. Tracking connections between components via wires
-        # 2. Handling labels (local, global, hierarchical)
-        # 3. Processing power symbols
-        # 4. Resolving junctions
-        
-        # For now, we'll implement a basic version that creates a list of nets
-        # based on component references and pin numbers
-        
-        # Process global labels as nets
-        for label in self.global_labels:
-            net_name = label['text']
-            self.nets[net_name] = []  # Initialize empty list for this net
-        
-        # Process power symbols as nets
-        for power in self.power_symbols:
-            net_name = power['type']
-            if net_name not in self.nets:
-                self.nets[net_name] = []
-        
-        # In a full implementation, we would now trace connections between
-        # components, but that requires a more complex algorithm to follow wires
-        # and detect connected pins
-        
-        # For demonstration, we'll add a placeholder note
-        print("Note: Full netlist building requires complex connectivity tracing")
-        print(f"Found {len(self.nets)} potential nets from labels and power symbols")
+    def _build_netlist(self, netlist: Element) -> None:
+        """Index the exported nodes by net and by component pin."""
+        for net in netlist.findall("nets/net"):
+            name = net.attrib["name"]
+            for node in net.findall("node"):
+                ref, pin = node.attrib["ref"], node.attrib["pin"]
+                self.nets[name].append({"component": ref, "pin": pin})
+                self.component_pins[ref, pin] = name
 
 
-def extract_netlist(schematic_path: str) -> Dict[str, Any]:
+def extract_netlist(schematic_path: str) -> dict[str, Any]:
     """Extract netlist information from a KiCad schematic file.
     
     Args:
@@ -413,7 +370,7 @@ def extract_netlist(schematic_path: str) -> Dict[str, Any]:
         }
 
 
-def analyze_netlist(netlist_data: Dict[str, Any]) -> Dict[str, Any]:
+def analyze_netlist(netlist_data: dict[str, Any]) -> dict[str, Any]:
     """Analyze netlist data to provide insights.
     
     Args:
@@ -430,7 +387,7 @@ def analyze_netlist(netlist_data: Dict[str, Any]) -> Dict[str, Any]:
     }
     
     # Analyze component types
-    for ref, component in netlist_data.get("components", {}).items():
+    for ref in netlist_data.get("components", {}):
         # Extract component type from reference (e.g., R1 -> R)
         comp_type = re.match(r'^([A-Za-z_]+)', ref)
         if comp_type:
