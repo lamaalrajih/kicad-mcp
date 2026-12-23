@@ -12,6 +12,17 @@ The netlist extraction functionality allows you to:
 4. Find specific component connections
 5. Visualize the connectivity of your design
 
+## Requirements
+
+Save the schematic before asking for connections. The server uses
+`kicad-cli sch export netlist --format kicadxml` to read the same component
+references, pin numbers and net names as KiCad, including those on child sheets.
+Coordinates, labels and wires describe the selected sheet.
+
+The CLI must be on `PATH` or discoverable by the server. Set `KICAD_CLI_PATH`
+to select a specific installation. For projects outside the working directory
+and KiCad project folders, add the project directory to `KICAD_SEARCH_PATHS`.
+
 ## Quick Reference
 
 | Task | Example Prompt |
